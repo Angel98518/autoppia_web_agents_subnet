@@ -1,8 +1,14 @@
 from __future__ import annotations
 
+import json
+import os
+import re
+import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Set, Tuple
 import bittensor as bt
 
+from autoppia_web_agents_subnet.validator import config as validator_config
 from autoppia_web_agents_subnet.validator.config import (
     IWAP_API_BASE_URL,
     IWAP_VALIDATOR_AUTH_MESSAGE,
@@ -37,21 +43,42 @@ class ValidatorPlatformMixin:
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        # Unify all validator local artifacts under the bittensor neuron path tree.
+        # This avoids splitting state between repo ./data and ~/.bittensor/...
+        try:
+            default_backup_dir = Path(str(self.config.neuron.full_path)).parent.parent / "data"
+        except Exception:
+            default_backup_dir = Path("data")
+        os.environ.setdefault("IWAP_BACKUP_DIR", str(default_backup_dir))
+        backup_dir = Path(os.environ.get("IWAP_BACKUP_DIR", str(default_backup_dir)))
         self._IWAP_VALIDATOR_AUTH_MESSAGE = IWAP_VALIDATOR_AUTH_MESSAGE or "I am a honest validator"
         self._auth_warning_emitted = False
         self.iwap_client = iwa_main.IWAPClient(
             base_url=IWAP_API_BASE_URL,
+            backup_dir=backup_dir,
             auth_provider=self._build_iwap_auth_headers,
         )
         self.current_round_id: Optional[str] = None
         self.current_round_tasks: Dict[str, iwa_models.TaskIWAP] = {}
         self.current_agent_runs: Dict[int, iwa_models.AgentRunIWAP] = {}
         self.current_miner_snapshots: Dict[int, iwa_models.MinerSnapshotIWAP] = {}
+        self._iwap_shadow_mode = False
         self.round_handshake_payloads: Dict[int, Any] = {}
+        self.eligibility_status_by_uid: Dict[int, str] = {}
         self.round_start_timestamp: float = 0.0
         self.agent_run_accumulators: Dict[int, Dict[str, float]] = {}
+        # (repo, commit) already evaluated per miner -> agent_run_id + stats (no re-eval on resubmit)
+        self._evaluated_commits_by_miner: Dict[int, Dict[str, Dict[str, Any]]] = {}  # uid -> "repo|commit" -> {agent_run_id, ...stats}
+        # Set during handshake when reusing a past run (same commit evaluated in a previous round)
+        self.reused_from_agent_run_id_by_uid: Dict[int, str] = {}
+        self.reused_stats_by_uid: Dict[int, Dict[str, Any]] = {}
         # Track completed (miner_uid, task_id) to avoid duplicates
         self._completed_pairs: Set[Tuple[int, str]] = set()
+        # Round-log periodic upload state (best effort, no hard dependency).
+        self._round_log_last_upload_ts: float = 0.0
+        self._round_log_last_uploaded_size: int = -1
+        self._round_log_last_uploaded_url: Optional[str] = None
+        self._round_log_last_upload_round_id: Optional[str] = None
         # Phase flags for IWAP steps (p1=start_round, p2=set_tasks)
         self._phases: Dict[str, Any] = {"p1_done": False, "p2_done": False}
 
@@ -76,14 +103,9 @@ class ValidatorPlatformMixin:
 
         # Calculate season and round within season
         season_number = iwa_main.compute_season_number(current_block)
-        round_number_in_season = iwa_main.compute_round_number_in_season(
-            current_block, round_length
-        )
+        round_number_in_season = iwa_main.compute_round_number_in_season(current_block, round_length)
 
-        return iwa_main.generate_validator_round_id(
-            season_number=season_number,
-            round_number_in_season=round_number_in_season
-        )
+        return iwa_main.generate_validator_round_id(season_number=season_number, round_number_in_season=round_number_in_season)
 
     def _build_iwap_auth_headers(self) -> Dict[str, str]:
         hotkey = getattr(self.wallet.hotkey, "ss58_address", None)
@@ -126,11 +148,133 @@ class ValidatorPlatformMixin:
 
     async def _iwap_start_round(self, *, current_block: int, n_tasks: int) -> None:
         await _utils_start_round_flow(self, current_block=current_block, n_tasks=n_tasks)
-    
+
+    @staticmethod
+    def _extract_round_numbers_from_round_id(round_id: Optional[str]) -> Tuple[Optional[int], Optional[int]]:
+        if not isinstance(round_id, str) or not round_id:
+            return None, None
+        pattern = re.match(r"^validator_round_(\d+)_(\d+)_.*$", round_id)
+        if not pattern:
+            return None, None
+        try:
+            return int(pattern.group(1)), int(pattern.group(2))
+        except Exception:
+            return None, None
+
+    async def _upload_round_log_snapshot(
+        self,
+        *,
+        reason: str,
+        force: bool = False,
+        min_interval_seconds: Optional[float] = None,
+    ) -> Optional[str]:
+        """
+        Best-effort upload of the current round log file to IWAP/S3.
+        Safe to call frequently; throttled by interval and no-change checks.
+        """
+        if getattr(self, "_iwap_offline_mode", False):
+            return None
+
+        round_id = getattr(self, "current_round_id", None)
+        if not round_id:
+            return None
+
+        if self._round_log_last_upload_round_id != round_id:
+            self._round_log_last_upload_round_id = round_id
+            self._round_log_last_upload_ts = 0.0
+            self._round_log_last_uploaded_size = -1
+            self._round_log_last_uploaded_url = None
+
+        try:
+            interval_cfg = float(getattr(validator_config, "ROUND_LOG_UPLOAD_INTERVAL_SECONDS", 120) or 120)
+        except Exception:
+            interval_cfg = 120.0
+        interval = float(min_interval_seconds) if min_interval_seconds is not None else interval_cfg
+        interval = max(0.0, interval)
+
+        now = time.time()
+        if not force and self._round_log_last_upload_ts > 0 and (now - self._round_log_last_upload_ts) < interval:
+            return self._round_log_last_uploaded_url
+
+        from autoppia_web_agents_subnet.utils.logging import ColoredLogger
+
+        round_log_file = ColoredLogger.get_round_log_file()
+        if not round_log_file:
+            return self._round_log_last_uploaded_url
+
+        round_log_path = Path(round_log_file)
+        if not round_log_path.exists():
+            return self._round_log_last_uploaded_url
+
+        try:
+            content = round_log_path.read_text(encoding="utf-8", errors="replace")
+            content_size = len(content.encode("utf-8"))
+        except Exception as exc:
+            self._log_iwap_phase(
+                "Phase 5",
+                f"round-log upload skipped ({reason}): read failed ({type(exc).__name__}: {exc})",
+                level="warning",
+                exc_info=False,
+            )
+            return self._round_log_last_uploaded_url
+
+        if not force and content_size == self._round_log_last_uploaded_size:
+            return self._round_log_last_uploaded_url
+
+        season_number, round_number_in_season = self._extract_round_numbers_from_round_id(round_id)
+        if season_number is None:
+            try:
+                season_number = int(getattr(getattr(self, "season_manager", None), "season_number", 0) or 0)
+            except Exception:
+                season_number = 0
+        if round_number_in_season is None:
+            try:
+                round_number_in_season = int(getattr(getattr(self, "round_manager", None), "round_number", 0) or 0)
+            except Exception:
+                round_number_in_season = 0
+
+        validator_uid = getattr(self, "uid", None)
+        validator_hotkey = None
+        try:
+            validator_hotkey_obj = getattr(getattr(self, "wallet", None), "hotkey", None)
+            validator_hotkey = getattr(validator_hotkey_obj, "ss58_address", None)
+        except Exception:
+            validator_hotkey = None
+
+        try:
+            url = await self.iwap_client.upload_round_log(
+                validator_round_id=round_id,
+                content=content,
+                season_number=season_number if isinstance(season_number, int) else None,
+                round_number_in_season=round_number_in_season if isinstance(round_number_in_season, int) else None,
+                validator_uid=validator_uid if isinstance(validator_uid, int) else None,
+                validator_hotkey=validator_hotkey,
+            )
+        except Exception as exc:
+            self._log_iwap_phase(
+                "Phase 5",
+                f"round-log upload failed ({reason}) for {round_id}: {type(exc).__name__}: {exc}",
+                level="warning",
+                exc_info=False,
+            )
+            return self._round_log_last_uploaded_url
+
+        self._round_log_last_upload_ts = now
+        self._round_log_last_uploaded_size = content_size
+        if isinstance(url, str) and url.strip():
+            self._round_log_last_uploaded_url = url.strip()
+            self._log_iwap_phase(
+                "Phase 5",
+                f"round-log uploaded ({reason}) for {round_id}",
+                level="success",
+                exc_info=False,
+            )
+        return self._round_log_last_uploaded_url
+
     async def _iwap_register_miners(self) -> None:
         """
         Register all participating miners in IWAP dashboard after handshake.
-        
+
         Creates records for each miner that responded to handshake:
         - validator_round_miners (miner identity and snapshot)
         - miner_evaluation_runs (agent run for this round)
@@ -177,19 +321,194 @@ class ValidatorPlatformMixin:
             tasks_completed=tasks_completed,
         )
 
+    def _iwap_prev_round_path(self) -> Path:
+        """Path to persist prev_round_agent_run_ids / prev_round_run_stats so is_reused survives validator restart."""
+        try:
+            full_path = Path(str(getattr(self, "config", None) and getattr(self.config, "neuron", None) and getattr(self.config.neuron, "full_path", None) or "."))
+        except Exception:
+            full_path = Path(".")
+        full_path.mkdir(parents=True, exist_ok=True)
+        return full_path / "iwap_prev_round.json"
+
+    def _save_iwap_prev_round_state(self) -> None:
+        """Persist prev_round_agent_run_ids, prev_round_run_stats and _evaluated_commits_by_miner to disk (best-effort)."""
+        try:
+            run_ids = getattr(self, "prev_round_agent_run_ids", None) or {}
+            stats = getattr(self, "prev_round_run_stats", None) or {}
+            evaluated = getattr(self, "_evaluated_commits_by_miner", None) or {}
+            if not run_ids and not stats and not evaluated:
+                return
+            path = self._iwap_prev_round_path()
+            # Serialize _evaluated_commits_by_miner: uid -> {"repo|commit": stats_dict}
+            evaluated_ser = {}
+            for uid, key_to_data in evaluated.items():
+                evaluated_ser[str(uid)] = dict(key_to_data)
+            data = {
+                "prev_round_agent_run_ids": {str(uid): run_id for uid, run_id in run_ids.items()},
+                "prev_round_run_stats": {str(uid): s for uid, s in stats.items()},
+                "evaluated_commits_by_miner": evaluated_ser,
+            }
+            path.write_text(json.dumps(data, indent=0), encoding="utf-8")
+        except Exception:
+            pass
+
+    def _load_iwap_prev_round_state(self) -> None:
+        """Load prev_round_agent_run_ids, prev_round_run_stats and _evaluated_commits_by_miner from disk so is_reused works after restart."""
+        try:
+            path = self._iwap_prev_round_path()
+            if not path.exists():
+                return
+            data = json.loads(path.read_text(encoding="utf-8"))
+            run_ids_raw = data.get("prev_round_agent_run_ids") or {}
+            stats_raw = data.get("prev_round_run_stats") or {}
+            self.prev_round_agent_run_ids = {int(uid): run_id for uid, run_id in run_ids_raw.items()}
+            self.prev_round_run_stats = {int(uid): s for uid, s in stats_raw.items()}
+            evaluated_raw = data.get("evaluated_commits_by_miner") or {}
+            self._evaluated_commits_by_miner = {int(uid): dict(key_to_data) for uid, key_to_data in evaluated_raw.items()}
+        except Exception:
+            self.prev_round_agent_run_ids = getattr(self, "prev_round_agent_run_ids", None) or {}
+            self.prev_round_run_stats = getattr(self, "prev_round_run_stats", None) or {}
+            self._evaluated_commits_by_miner = getattr(self, "_evaluated_commits_by_miner", None) or {}
+
     def _reset_iwap_round_state(self) -> None:
+        # Persist current runs/stats for next round (reused-run resolution).
+        # Only snapshot when we have runs (first caller, e.g. finish_round_flow); if called again
+        # from settlement after current_agent_runs was already cleared, do not overwrite prev_round_* with empty.
+        current_runs = getattr(self, "current_agent_runs", None) or {}
+        if current_runs:
+            self.prev_round_agent_run_ids = {uid: run.agent_run_id for uid, run in current_runs.items()}
+            self.prev_round_run_stats = {}
+            for uid, run in current_runs.items():
+                acc = getattr(self, "agent_run_accumulators", {}).get(uid, {})
+                tasks = int(acc.get("tasks", 0) or 0)
+                reward_sum = float(acc.get("reward", 0.0) or 0.0)
+                eval_sum = float(acc.get("eval_score", 0.0) or 0.0)
+                time_sum = float(acc.get("execution_time", 0.0) or 0.0)
+                avg_score = (eval_sum / tasks) if tasks else (getattr(run, "average_score", None) or 0.0)
+                avg_reward = (reward_sum / tasks) if tasks else (getattr(run, "average_reward", None) or 0.0)
+                avg_time = (time_sum / tasks) if tasks else (getattr(run, "average_execution_time", None) or 0.0)
+                round_rewards = getattr(getattr(self, "round_manager", None), "round_rewards", {}) or {}
+                miner_rewards = round_rewards.get(uid, []) or []
+                success_tasks = len([r for r in miner_rewards if float(r) >= 0.5])
+                agent_for_uid = getattr(self, "agents_dict", {}).get(uid)
+                self.prev_round_run_stats[uid] = {
+                    "agent_run_id": run.agent_run_id,
+                    "average_score": avg_score,
+                    "average_reward": avg_reward,
+                    "average_execution_time": avg_time,
+                    "total_tasks": tasks or len(miner_rewards),
+                    "success_tasks": success_tasks,
+                    "failed_tasks": (tasks or len(miner_rewards)) - success_tasks,
+                    "zero_reason": getattr(agent_for_uid, "zero_reason", None) if agent_for_uid else None,
+                }
         self.current_round_id = None
         self.current_round_tasks = {}
         self.current_agent_runs = {}
         self.current_miner_snapshots = {}
         self.round_handshake_payloads = {}
+        self.eligibility_status_by_uid = {}
         self.round_start_timestamp = 0.0
         self.agent_run_accumulators = {}
         self._completed_pairs = set()
         self._phases = {"p1_done": False, "p2_done": False}
+        self.reused_from_agent_run_id_by_uid = {}
+        self.reused_stats_by_uid = {}
+        self._s3_task_log_urls = []
+        self._round_log_last_upload_ts = 0.0
+        self._round_log_last_uploaded_size = -1
+        self._round_log_last_uploaded_url = None
+        self._round_log_last_upload_round_id = None
+        self._iwap_shadow_mode = False
+        try:
+            from autoppia_web_agents_subnet.utils.logging import ColoredLogger
+
+            ColoredLogger.clear_round_log_file()
+        except Exception:
+            pass
         # Reset round number to force recalculation on next round start
         # This prevents reusing stale values when discarding old round state
         self._current_round_number = None
+
+        # Persist prev_round so after validator restart we still send is_reused/reused_from_agent_run_id
+        self._save_iwap_prev_round_state()
+
+    def _register_evaluated_commit(
+        self,
+        uid: int,
+        normalized_repo: str,
+        commit_sha: str,
+        agent_run_id: str,
+        stats: Optional[Dict[str, Any]] = None,
+    ) -> None:
+        """Record that we evaluated (repo, commit) for this miner so we don't re-evaluate on resubmit."""
+        if not normalized_repo or not commit_sha or not agent_run_id:
+            return
+        key = f"{normalized_repo.strip()}|{commit_sha.strip()}"
+        if not isinstance(getattr(self, "_evaluated_commits_by_miner", None), dict):
+            self._evaluated_commits_by_miner = {}
+        existing = (self._evaluated_commits_by_miner.get(uid) or {}).get(key)
+        incoming = {"agent_run_id": agent_run_id, **(stats or {})}
+        # Keep explicit first/last evaluated round metadata per commit key.
+        season_val = incoming.get("evaluated_season")
+        round_val = incoming.get("evaluated_round")
+        if season_val is not None and "last_evaluated_season" not in incoming:
+            incoming["last_evaluated_season"] = season_val
+        if round_val is not None and "last_evaluated_round" not in incoming:
+            incoming["last_evaluated_round"] = round_val
+        if season_val is not None and "first_evaluated_season" not in incoming:
+            incoming["first_evaluated_season"] = season_val
+        if round_val is not None and "first_evaluated_round" not in incoming:
+            incoming["first_evaluated_round"] = round_val
+
+        # Do not downgrade a good reusable source with an empty/incomplete run.
+        # Keep first meaningful evaluated run as anchor for reuse.
+        if isinstance(existing, dict):
+            # Preserve first evaluation markers forever for this commit.
+            if existing.get("first_evaluated_season") is not None:
+                incoming["first_evaluated_season"] = existing.get("first_evaluated_season")
+            if existing.get("first_evaluated_round") is not None:
+                incoming["first_evaluated_round"] = existing.get("first_evaluated_round")
+            try:
+                existing_total = int(existing.get("total_tasks", 0) or 0)
+            except Exception:
+                existing_total = 0
+            try:
+                incoming_total = int(incoming.get("total_tasks", 0) or 0)
+            except Exception:
+                incoming_total = 0
+
+            if existing_total > 0 and incoming_total <= 0:
+                # Never overwrite a good evaluation with a failed one (deploy error, 0 tasks).
+                return
+            if existing_total > 0 and incoming_total > 0:
+                # Keep the first successful evaluation as the canonical reuse anchor.
+                return
+            if existing_total <= 0 and incoming_total > 0:
+                # Upgrade: replace a previously failed evaluation with a good one.
+                self._evaluated_commits_by_miner.setdefault(uid, {})[key] = incoming
+                try:
+                    self._save_iwap_prev_round_state()
+                except Exception:
+                    pass
+                return
+            # Both existing and incoming have total_tasks=0: nothing useful to store.
+            return
+
+        # No existing entry. Only register evaluations that actually produced tasks;
+        # skip failed evaluations (deploy error, short SHA, etc.) so that the same
+        # commit is re-evaluated next round instead of being frozen with 0 tasks.
+        try:
+            incoming_total = int(incoming.get("total_tasks", 0) or 0)
+        except Exception:
+            incoming_total = 0
+        if incoming_total <= 0:
+            return
+
+        self._evaluated_commits_by_miner.setdefault(uid, {})[key] = incoming
+        try:
+            self._save_iwap_prev_round_state()
+        except Exception:
+            pass
 
     # ──────────────────────────────────────────────────────────────────────────
     # Async subtensor provider for consensus (single instance per validator)

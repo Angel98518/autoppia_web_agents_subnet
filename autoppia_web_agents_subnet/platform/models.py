@@ -166,6 +166,11 @@ class AgentRunIWAP:
     rank: Optional[int] = None
     weight: Optional[float] = None
     metadata: Dict[str, Any] = field(default_factory=dict)
+    # Reused run: same code as previous round, no re-evaluation
+    is_reused: bool = False
+    reused_from_agent_run_id: Optional[str] = None
+    # Reason for score 0 when applicable (e.g. task_timeout, over_cost_limit); copied from source when reused
+    zero_reason: Optional[str] = None
 
     def to_payload(self) -> Dict[str, Any]:
         data = asdict(self)
@@ -203,8 +208,8 @@ class EvaluationResultIWAP:
     validator_uid: int
     validator_hotkey: str  # Required field for Evaluation model
     miner_uid: Optional[int]
-    eval_score: float  # Evaluation score (tests/actions only, 0-1)
-    reward: float  # Reward value (eval_score + time_score, used for consensus)
+    eval_score: float  # Pure evaluation quality score (tests/actions only, 0-1)
+    reward: float  # Final task reward used by consensus (eval_score + time/cost shaping + penalties)
     test_results: List[Dict[str, Any]] = field(default_factory=list)  # Simplified from matrix to list
     execution_history: List[Dict[str, Any]] = field(default_factory=list)
     feedback: Optional[Dict[str, Any]] = None
@@ -214,9 +219,14 @@ class EvaluationResultIWAP:
     metadata: Dict[str, Any] = field(default_factory=dict)
     # LLM usage tracking (single source of truth)
     llm_usage: Optional[List[Dict[str, Any]]] = None  # Per-call usage [{provider, model?, tokens?, cost?}]
+    # Reason for score 0 at evaluation level (e.g. task_timeout, tests_failed)
+    zero_reason: Optional[str] = None
 
     def to_payload(self) -> Dict[str, Any]:
         data = asdict(self)
+        # Emit evaluation_score (canonical); drop eval_score from payload
+        if "eval_score" in data:
+            data["evaluation_score"] = data.pop("eval_score")
         # Only include metadata if it has useful information (not empty)
         if self.metadata:
             data["metadata"] = self.metadata
@@ -228,7 +238,7 @@ class RoundWinnerIWAP:
     miner_uid: Optional[int]
     miner_hotkey: Optional[str]
     rank: int
-    score: float
+    score: float  # Winner reward for the round/season decision; this is not raw eval_score
 
     def to_payload(self) -> Dict[str, Any]:
         return _drop_nones(asdict(self))
@@ -241,11 +251,16 @@ class FinishRoundAgentRunIWAP:
     # weight removed - now only in post_consensus_evaluation
     # FASE 1: Nuevos campos
     miner_name: Optional[str] = None
-    avg_reward: Optional[float] = None  # Average reward (eval_score + time_score)
+    avg_reward: Optional[float] = None  # Local per-validator average reward used as consensus input
     avg_evaluation_time: Optional[float] = None
     tasks_attempted: Optional[int] = None
     tasks_completed: Optional[int] = None
     tasks_failed: Optional[int] = None
+    # Reason for score 0 when applicable (e.g. over_cost_limit, deploy_failed, all_tasks_failed)
+    zero_reason: Optional[str] = None
+    # Reuse: same (repo, commit) already evaluated in a previous round this season
+    is_reused: bool = False
+    reused_from_agent_run_id: Optional[str] = None
 
     def to_payload(self) -> Dict[str, Any]:
         return _drop_nones(asdict(self))
@@ -253,7 +268,7 @@ class FinishRoundAgentRunIWAP:
 
 @dataclass
 class RoundMetadataIWAP:
-    """Round timing and metadata."""
+    """Round timing and metadata. Backend uses round_size_epochs/season_size_epochs/minimum_start_block to persist round_config (main validator only)."""
 
     round_number: int
     started_at: float
@@ -264,9 +279,16 @@ class RoundMetadataIWAP:
     end_epoch: float
     tasks_total: int
     tasks_completed: int
-    miners_responded_handshake: int
-    miners_active: int
+    miners_responded_handshake: int  # miners that answered the round handshake
+    miners_evaluated: int  # miners that had at least one task evaluated (appear in rewards)
     emission: Optional[Dict[str, Any]] = None
+    # Miners that were not re-evaluated this round (same git commit as last evaluated round)
+    miners_reused_same_commit: Optional[List[int]] = None
+    # Round/season config: backend persists to round_config table (main validator only) so dashboard uses validator timing
+    round_size_epochs: Optional[float] = None
+    season_size_epochs: Optional[float] = None
+    minimum_start_block: Optional[int] = None
+    blocks_per_epoch: Optional[int] = None
 
     def to_payload(self) -> Dict[str, Any]:
         return _drop_nones(asdict(self))
@@ -276,16 +298,20 @@ class RoundMetadataIWAP:
 class FinishRoundIWAP:
     status: str
     ended_at: float
-    summary: Optional[Dict[str, int]] = None
+    summary: Optional[Dict[str, Any]] = None
     agent_runs: List[FinishRoundAgentRunIWAP] = field(default_factory=list)
     # FASE 1: Nuevos campos opcionales
     round_metadata: Optional[RoundMetadataIWAP] = None
     local_evaluation: Optional[Dict[str, Any]] = None
-    post_consensus_evaluation: Optional[Dict[str, Any]] = None
+    post_consensus_evaluation: Optional[Dict[str, Any]] = None  # Stake-weighted consensus metrics across included validators
+    validator_summary: Optional[Dict[str, Any]] = None
     # FASE 2: IPFS data
     ipfs_uploaded: Optional[Dict[str, Any]] = None
     ipfs_downloaded: Optional[Dict[str, Any]] = None
-    # Deprecated fields (kept for backward compatibility but no longer populated)
+    s3_logs_url: Optional[str] = None
+    validator_state: Optional[Dict[str, Any]] = None
+    validator_iwap_prev_round_json: Optional[Dict[str, Any]] = None
+    # Compatibility fields kept in the payload shape even though current consumers use the richer summaries
     winners: List[RoundWinnerIWAP] = field(default_factory=list)
     winner_scores: List[float] = field(default_factory=list)
     weights: Dict[str, float] = field(default_factory=dict)
@@ -301,16 +327,24 @@ class FinishRoundIWAP:
         # Add new fields if present
         if self.round_metadata:
             payload["round"] = self.round_metadata.to_payload()
-        if self.local_evaluation:
+        if self.local_evaluation is not None:
             payload["local_evaluation"] = self.local_evaluation
-        if self.post_consensus_evaluation:
+        if self.post_consensus_evaluation is not None:
             payload["post_consensus_evaluation"] = self.post_consensus_evaluation
-        if self.ipfs_uploaded:
+        if self.validator_summary is not None:
+            payload["validator_summary"] = self.validator_summary
+        if self.ipfs_uploaded is not None:
             payload["ipfs_uploaded"] = self.ipfs_uploaded
-        if self.ipfs_downloaded:
+        if self.ipfs_downloaded is not None:
             payload["ipfs_downloaded"] = self.ipfs_downloaded
+        if self.s3_logs_url is not None:
+            payload["s3_logs_url"] = self.s3_logs_url
+        if self.validator_state is not None:
+            payload["validator_state"] = self.validator_state
+        if self.validator_iwap_prev_round_json is not None:
+            payload["validator_iwap_prev_round_json"] = self.validator_iwap_prev_round_json
 
-        # Deprecated fields (only included if populated for backward compatibility)
+        # Compatibility fields included only when populated
         if self.winners:
             payload["winners"] = [winner.to_payload() for winner in self.winners]
         if self.winner_scores:

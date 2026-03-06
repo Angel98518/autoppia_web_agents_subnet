@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from typing import Any, Dict, Optional
+import re
 
 import bittensor as bt
 from bittensor import AsyncSubtensor  # type: ignore
@@ -33,6 +34,38 @@ def _safe_season_number(self, current_block: int) -> int:
         return 0
 
 
+def _resolve_expected_season_round(self, current_block: int) -> tuple[int, int]:
+    """
+    Resolve the season/round that is being settled.
+
+    Priority:
+    1) `current_round_id` (authoritative for the active round lifecycle)
+    2) `_current_round_number` + season from block
+    3) block-derived season/round fallback
+    """
+    round_id = str(getattr(self, "current_round_id", "") or "")
+    if round_id:
+        m = re.match(r"^validator_round_(\d+)_(\d+)_", round_id)
+        if m:
+            try:
+                return int(m.group(1)), int(m.group(2))
+            except Exception:
+                pass
+
+    season_number = _safe_season_number(self, current_block)
+    try:
+        current_round = int(getattr(self, "_current_round_number", 0) or 0)
+    except Exception:
+        current_round = 0
+    if current_round > 0:
+        return int(season_number), int(current_round)
+
+    try:
+        return int(season_number), int(self.round_manager.calculate_round(current_block))
+    except Exception:
+        return int(season_number), 0
+
+
 def _stake_to_float(stake_val: Any) -> float:
     """Convert various stake representations to a float TAO value."""
     try:
@@ -46,6 +79,183 @@ def _stake_to_float(stake_val: Any) -> float:
         return float(stake_val)
     except Exception:
         return 0.0
+
+
+def _payload_log_summary(payload: dict) -> dict:
+    """Return a compact payload summary for logs."""
+    out = dict(payload)
+    rewards = out.get("rewards")
+    scores = out.get("scores")
+    metrics = out.get("miner_metrics")
+
+    def _summarize_rewards_map(raw: Any) -> str | None:
+        if not isinstance(raw, dict):
+            return None
+        vals = []
+        for v in raw.values():
+            try:
+                vals.append(float(v))
+            except Exception:
+                continue
+        if len(raw) <= 10:
+            return None
+        nz = sum(1 for v in vals if float(v) > 0.0)
+        return f"<{len(raw)} miners, non_zero={nz}, sum={sum(vals):.4f}>"
+
+    rewards_summary = _summarize_rewards_map(rewards)
+    if rewards_summary:
+        out["rewards"] = rewards_summary
+
+    scores_summary = _summarize_rewards_map(scores)
+    if scores_summary:
+        out["scores"] = scores_summary
+
+    if isinstance(metrics, dict) and len(metrics) > 10:
+        handshake_ok = 0
+        for entry in metrics.values():
+            if isinstance(entry, dict) and entry.get("handshake_ok") is True:
+                handshake_ok += 1
+        out["miner_metrics"] = f"<{len(metrics)} miners, handshake_ok={handshake_ok}>"
+
+    return out
+
+
+def _normalize_rewards_map(raw_scores: Dict[Any, Any]) -> Dict[str, float]:
+    normalized: Dict[str, float] = {}
+    for uid_raw, score_raw in (raw_scores or {}).items():
+        try:
+            uid_i = int(uid_raw)
+            score_f = float(score_raw)
+        except Exception:
+            continue
+        normalized[str(uid_i)] = float(score_f)
+    return normalized
+
+
+def _extract_metric_value(entry: dict, *keys: str) -> Optional[float]:
+    for key in keys:
+        if key not in entry:
+            continue
+        try:
+            return float(entry.get(key))
+        except Exception:
+            continue
+    return None
+
+
+def _extract_int_metric_value(entry: dict, *keys: str) -> Optional[int]:
+    for key in keys:
+        if key not in entry:
+            continue
+        try:
+            return int(entry.get(key))
+        except Exception:
+            continue
+    return None
+
+
+def _eligibility_status_is_valid(status: Any) -> bool:
+    return str(status or "").strip().lower() in {"handshake_valid", "reused", "evaluated"}
+
+
+def _build_snapshot_miner_metrics(self, rewards: Dict[str, float]) -> Dict[str, Dict[str, Any]]:
+    """Build per-miner metrics snapshot included in IPFS payload."""
+    metrics: Dict[str, Dict[str, Any]] = {}
+    run_map = getattr(self, "current_agent_runs", None) or {}
+    handshake_results = getattr(self, "handshake_results", None) or {}
+    eligibility_statuses = getattr(self, "eligibility_status_by_uid", None) or {}
+
+    candidate_uids: set[int] = set()
+    for uid_raw in rewards.keys():
+        try:
+            candidate_uids.add(int(uid_raw))
+        except Exception:
+            continue
+    for uid_raw in run_map.keys():
+        try:
+            candidate_uids.add(int(uid_raw))
+        except Exception:
+            continue
+    if isinstance(handshake_results, dict):
+        for uid_raw in handshake_results.keys():
+            try:
+                candidate_uids.add(int(uid_raw))
+            except Exception:
+                continue
+
+    for uid in sorted(candidate_uids):
+        run = run_map.get(uid)
+        run_meta = getattr(run, "metadata", {}) if run is not None else {}
+        if not isinstance(run_meta, dict):
+            run_meta = {}
+        handshake_status = None
+        if isinstance(handshake_results, dict):
+            handshake_status = handshake_results.get(uid)
+            if handshake_status is None:
+                handshake_status = handshake_results.get(str(uid))
+        if handshake_status is None:
+            handshake_status = "unknown"
+        eligibility_status = None
+        if isinstance(eligibility_statuses, dict):
+            eligibility_status = eligibility_statuses.get(uid)
+            if eligibility_status is None:
+                eligibility_status = eligibility_statuses.get(str(uid))
+        if eligibility_status is None:
+            eligibility_status = handshake_status
+        reward_val = float(rewards.get(str(uid), 0.0))
+
+        avg_eval_score = None
+        avg_eval_time = None
+        avg_cost = None
+        tasks_sent = 0
+        tasks_success = 0
+        tasks_failed = 0
+        if run is not None:
+            try:
+                avg_eval_score = float(getattr(run, "average_score", None))
+            except Exception:
+                avg_eval_score = None
+            try:
+                avg_eval_time = float(getattr(run, "average_execution_time", None))
+            except Exception:
+                avg_eval_time = None
+            try:
+                avg_cost = float(run_meta.get("average_cost"))
+            except Exception:
+                avg_cost = None
+            try:
+                tasks_sent = int(getattr(run, "total_tasks", 0) or 0)
+            except Exception:
+                tasks_sent = 0
+            try:
+                tasks_success = int(getattr(run, "completed_tasks", 0) or 0)
+            except Exception:
+                tasks_success = 0
+            try:
+                tasks_failed = int(getattr(run, "failed_tasks", 0) or 0)
+            except Exception:
+                tasks_failed = max(tasks_sent - tasks_success, 0)
+            if tasks_failed <= 0:
+                tasks_failed = max(tasks_sent - tasks_success, 0)
+
+        metrics[str(uid)] = {
+            "miner_uid": int(uid),
+            "reward": float(reward_val),
+            "avg_reward": float(reward_val),
+            "avg_eval_score": float(avg_eval_score) if avg_eval_score is not None else None,
+            "avg_eval_time": float(avg_eval_time) if avg_eval_time is not None else None,
+            "avg_cost": float(avg_cost) if avg_cost is not None else None,
+            "tasks_sent": int(tasks_sent),
+            "tasks_success": int(tasks_success),
+            "tasks_failed": int(tasks_failed),
+            "handshake_status": str(handshake_status),
+            "handshake_ok": bool(handshake_status == "ok"),
+            "eligibility_status": str(eligibility_status),
+            "eligible_this_round": bool(_eligibility_status_is_valid(eligibility_status)),
+            "is_reused": bool(getattr(run, "is_reused", False)) if run is not None else False,
+        }
+
+    return metrics
 
 
 def _hotkey_to_uid_map(metagraph) -> Dict[str, int]:
@@ -79,17 +289,36 @@ async def publish_round_snapshot(
     self.round_manager.enter_phase(
         RoundPhase.CONSENSUS,
         block=self.block,
-        note=f"Publishing consensus snapshot",
+        note="Publishing consensus snapshot",
     )
 
     current_block = self.block
     consensus_version = CONSENSUS_VERSION
-    season_number = _safe_season_number(self, current_block)
-    round_number = self.round_manager.calculate_round(current_block)
+    season_number, round_number = _resolve_expected_season_round(self, current_block)
     boundaries = self.round_manager.get_current_boundaries()
     start_epoch = int(boundaries["round_start_epoch"])
-    target_epoch = int(boundaries["round_target_epoch"])    
-    
+    target_epoch = int(boundaries["round_target_epoch"])
+    rewards = _normalize_rewards_map(scores)
+    miner_metrics = _build_snapshot_miner_metrics(self, rewards)
+    handshake_results_raw = getattr(self, "handshake_results", None) or {}
+    handshake_results: Dict[str, str] = {}
+    eligibility_statuses_raw = getattr(self, "eligibility_status_by_uid", None) or {}
+    eligibility_statuses: Dict[str, str] = {}
+    if isinstance(handshake_results_raw, dict):
+        for uid_raw, status_raw in handshake_results_raw.items():
+            try:
+                uid_key = str(int(uid_raw))
+            except Exception:
+                uid_key = str(uid_raw)
+            handshake_results[uid_key] = str(status_raw)
+    if isinstance(eligibility_statuses_raw, dict):
+        for uid_raw, status_raw in eligibility_statuses_raw.items():
+            try:
+                uid_key = str(int(uid_raw))
+            except Exception:
+                uid_key = str(uid_raw)
+            eligibility_statuses[uid_key] = str(status_raw)
+
     payload = {
         "v": int(consensus_version),
         "s": int(season_number),
@@ -102,17 +331,22 @@ async def publish_round_snapshot(
         "validator_hotkey": self.wallet.hotkey.ss58_address,
         "validator_round_id": getattr(self, "current_round_id", None),
         "validator_version": getattr(self, "version", None),
-        "scores": scores,
+        # Canonical field: rewards. Keep scores as a compatibility alias for older readers.
+        "rewards": rewards,
+        "scores": rewards,
+        "miner_metrics": miner_metrics,
+        "handshake_results": handshake_results,
+        "eligibility_statuses": eligibility_statuses,
     }
 
     try:
         import json
 
-        payload_json = json.dumps(payload, indent=2, sort_keys=True)
+        payload_json = json.dumps(_payload_log_summary(payload), separators=(",", ":"), sort_keys=True)
 
         bt.logging.info("=" * 80)
-        bt.logging.info(ipfs_tag("UPLOAD", f"Round {payload.get('r')} | {len(payload.get('scores', {}))} miners"))
-        bt.logging.info(ipfs_tag("UPLOAD", f"Payload:\n{payload_json}"))
+        bt.logging.info(ipfs_tag("UPLOAD", f"Round {payload.get('r')} | {len(payload.get('rewards', {}))} miners"))
+        bt.logging.info(ipfs_tag("UPLOAD", f"Payload: {payload_json}"))
 
         cid, sha_hex, byte_len = await add_json_async(
             payload,
@@ -146,9 +380,7 @@ async def publish_round_snapshot(
     }
 
     try:
-        bt.logging.info(
-            f"📮 CONSENSUS COMMIT START | v={commit_payload['v']} s={commit_payload['s']} r={commit_payload['r']} | cid={commit_payload['c']}"
-        )
+        bt.logging.info(f"📮 CONSENSUS COMMIT START | v={commit_payload['v']} s={commit_payload['s']} r={commit_payload['r']} | cid={commit_payload['c']}")
         ok = await write_plain_commitment_json(
             st,
             wallet=self.wallet,
@@ -157,7 +389,7 @@ async def publish_round_snapshot(
         )
         if ok:
             try:
-                commit_block = self.subtensor.get_current_block()
+                commit_block = self.get_current_block(fresh=True)
             except Exception:
                 commit_block = None
             else:
@@ -183,18 +415,23 @@ async def publish_round_snapshot(
 async def aggregate_scores_from_commitments(
     self,
     *,
-    st: AsyncSubtensor,  
+    st: AsyncSubtensor,
 ) -> tuple[Dict[int, float], Dict[str, Any]]:
     """
-    Read all validators' commitments for this round window and compute stake-weighted
-    average scores per miner UID.
+    Read validators' commitments for the current round and compute consensus metrics.
 
-    Returns a tuple: (final_scores, details)
-      - final_scores: Dict[uid -> aggregated score]
+    The consensus winner signal is the stake-weighted average of each validator's
+    published per-miner reward. In parallel we also aggregate the observability
+    metrics carried in `miner_metrics` using the same stake weights:
+    `avg_reward`, `avg_eval_score`, `avg_eval_time`, `avg_cost`, `tasks_sent`,
+    and `tasks_success`.
+
+    Returns a tuple: (consensus_rewards, details)
+      - consensus_rewards: Dict[uid -> stake-weighted consensus reward]
       - details:
           {
             "validators": [ {"hotkey": str, "uid": int|"?", "stake": float, "cid": str} ],
-            "scores_by_validator": { hotkey: { uid: score } }
+            "scores_by_validator": { hotkey: { uid: reward } }
           }
     """
     # Build hotkey->uid and stake map
@@ -212,29 +449,28 @@ async def aggregate_scores_from_commitments(
 
     current_block = self.block
     consensus_version = CONSENSUS_VERSION
-    season_number = _safe_season_number(self, current_block)
-    round_number = self.round_manager.calculate_round(current_block)
+    season_number, round_number = _resolve_expected_season_round(self, current_block)
 
     # Fetch all plain commitments and select those for this round (v5 with CID)
     try:
         commits = await read_all_plain_commitments(st, netuid=self.config.netuid, block=None)
-        bt.logging.info(
-            consensus_tag(f"Aggregate | Expected round {round_number} | Commitments found: {len(commits or {})}")
-        )
+        bt.logging.info(consensus_tag(f"Aggregate | Expected round {round_number} | Commitments found: {len(commits or {})}"))
         if commits:
             bt.logging.info(consensus_tag(f"Found {len(commits)} validator commitments:"))
             for hk, entry in list(commits.items())[:5]:
-                bt.logging.info(
-                    consensus_tag(f"  - {hk[:12]}... | Round {entry.get('r')} | Phase {entry.get('p')} | CID {str(entry.get('c', 'N/A'))[:24]}...")
-                )
+                bt.logging.info(consensus_tag(f"  - {hk[:12]}... | Round {entry.get('r')} | Phase {entry.get('p')} | CID {str(entry.get('c', 'N/A'))[:24]}..."))
     except Exception as e:
         bt.logging.error(f"❌ Failed to read commitments from blockchain: {e}")
         commits = {}
 
+    # Descargado: en el bloque actual se leen los commitments on-chain; solo se aceptan los que
+    # cumplen s=season, r=round, v=1 (consensus version) y validator_version compatible; para
+    # cada uno se descarga ese CID y se obtiene ese JSON.
     bt.logging.info(f"[CONSENSUS] Filtering commitments for current round: {round_number}")
 
     weighted_sum: Dict[int, float] = {}
     weight_total: Dict[int, float] = {}
+    metric_acc: Dict[int, Dict[str, float]] = {}
 
     included = 0
     skipped_legacy_consensus_version = 0
@@ -244,6 +480,7 @@ async def aggregate_scores_from_commitments(
     skipped_low_stake = 0
     skipped_ipfs = 0
     skipped_verification_fail = 0
+    skipped_wrong_validator_version = 0
     skipped_legacy_consensus_version_list: list[tuple[str, int]] = []  # (hk, version)
     skipped_wrong_season_list: list[tuple[str, int]] = []  # (hk, season_number)
     skipped_wrong_round_list: list[tuple[str, int]] = []  # (hk, round_number)
@@ -251,9 +488,11 @@ async def aggregate_scores_from_commitments(
     skipped_low_stake_list: list[tuple[str, float]] = []  # (hk, stake)
     skipped_ipfs_list: list[tuple[str, str]] = []  # (hk, cid)
     skipped_verification_fail_list: list[tuple[str, str]] = []  # (hk, reason)
+    skipped_wrong_validator_version_list: list[tuple[str, str]] = []  # (hk, payload_version)
 
     fetched: list[tuple[str, str, float]] = []
     scores_by_validator: Dict[str, Dict[int, float]] = {}
+    downloaded_payloads: list[Dict[str, Any]] = []
 
     for hk, entry in (commits or {}).items():
         if not isinstance(entry, dict):
@@ -272,9 +511,7 @@ async def aggregate_scores_from_commitments(
         if entry_consensus_version != int(consensus_version):
             skipped_legacy_consensus_version += 1
             skipped_legacy_consensus_version_list.append((hk, entry_consensus_version))
-            bt.logging.debug(
-                f"⏭️ Skip {hk[:10]}…: legacy consensus version (has v={entry_consensus_version}, need v={consensus_version})"
-            )
+            bt.logging.debug(f"⏭️ Skip {hk[:10]}…: legacy consensus version (has v={entry_consensus_version}, need v={consensus_version})")
             continue
 
         raw_s = entry.get("s", None)
@@ -288,18 +525,14 @@ async def aggregate_scores_from_commitments(
         if entry_season_number != int(season_number):
             skipped_wrong_season += 1
             skipped_wrong_season_list.append((hk, entry_season_number))
-            bt.logging.debug(
-                f"⏭️ Skip {hk[:10]}…: wrong season (has s={entry_season_number}, need s={season_number})"
-            )
+            bt.logging.debug(f"⏭️ Skip {hk[:10]}…: wrong season (has s={entry_season_number}, need s={season_number})")
             continue
 
         entry_round_number = int(entry.get("r", -1))
         if entry_round_number != round_number:
             skipped_wrong_round += 1
             skipped_wrong_round_list.append((hk, entry_round_number))
-            bt.logging.debug(
-                f"⏭️ Skip {hk[:10]}…: wrong round (has r={entry_round_number}, need r={round_number})"
-            )
+            bt.logging.debug(f"⏭️ Skip {hk[:10]}…: wrong round (has r={entry_round_number}, need r={round_number})")
             continue
 
         cid = entry.get("c")
@@ -315,22 +548,24 @@ async def aggregate_scores_from_commitments(
         if st_val < float(MIN_VALIDATOR_STAKE_FOR_CONSENSUS_TAO):
             skipped_low_stake += 1
             skipped_low_stake_list.append((hk, st_val))
-            bt.logging.debug(
-                f"⏭️ Skip {hk[:10]}…: low stake ({st_val:.1f}τ < {float(MIN_VALIDATOR_STAKE_FOR_CONSENSUS_TAO):.1f}τ)"
-            )
+            bt.logging.debug(f"⏭️ Skip {hk[:10]}…: low stake ({st_val:.1f}τ < {float(MIN_VALIDATOR_STAKE_FOR_CONSENSUS_TAO):.1f}τ)")
             continue
 
         try:
             payload, _norm, _h = await get_json_async(cid, api_url=IPFS_API_URL)
             import json
 
-            payload_json = json.dumps(payload, indent=2, sort_keys=True)
+            payload_json = json.dumps(_payload_log_summary(payload), separators=(",", ":"), sort_keys=True)
 
             bt.logging.info("=" * 80)
             bt.logging.info(f"[IPFS] [DOWNLOAD] Validator {hk[:12]}... (UID {validator_uid}) | CID: {cid}")
             bt.logging.info(f"[IPFS] [DOWNLOAD] URL: http://ipfs.metahash73.com:5001/api/v0/cat?arg={cid}")
-            bt.logging.info(f"[IPFS] [DOWNLOAD] Payload:\n{payload_json}")
-            bt.logging.success(f"[IPFS] [DOWNLOAD] ✅ SUCCESS - Round {payload.get('r')} | {len(payload.get('scores', {}))} miners | Stake: {st_val:.2f}τ")
+            bt.logging.info(f"[IPFS] [DOWNLOAD] Payload: {payload_json}")
+            payload_rewards = payload.get("rewards")
+            if not isinstance(payload_rewards, dict):
+                payload_rewards = payload.get("scores")
+            miner_count = len(payload_rewards) if isinstance(payload_rewards, dict) else 0
+            bt.logging.success(f"[IPFS] [DOWNLOAD] ✅ SUCCESS - Round {payload.get('r')} | {miner_count} miners | Stake: {st_val:.2f}τ")
             bt.logging.info("=" * 80)
         except Exception as e:
             skipped_ipfs += 1
@@ -341,25 +576,124 @@ async def aggregate_scores_from_commitments(
             bt.logging.info(f"[CONSENSUS] Skip {hk[:12]}... | Reason: payload is not dict")
             continue
 
-        scores = payload.get("scores")
-        if not isinstance(scores, dict):
+        # También debe coincidir el validator_version del payload con el de este validator.
+        expected_validator_version = getattr(self, "version", None)
+        if expected_validator_version is not None:
+            payload_validator_version = payload.get("validator_version")
+            if payload_validator_version != expected_validator_version:
+                skipped_wrong_validator_version += 1
+                pv_str = str(payload_validator_version) if payload_validator_version is not None else "missing"
+                skipped_wrong_validator_version_list.append((hk, pv_str))
+                bt.logging.debug(f"⏭️ Skip {hk[:10]}…: wrong validator_version (payload has {pv_str}, need {expected_validator_version})")
+                continue
+
+        rewards = payload.get("rewards")
+        if not isinstance(rewards, dict):
+            rewards = payload.get("scores")
+        if not isinstance(rewards, dict):
             continue
 
-        # Record per-validator scores (converted to int uid)
+        # Record each validator's published per-miner reward map (converted to int uid).
         per_val_map: Dict[int, float] = {}
-        for uid_s, sc in scores.items():
+        effective_weight = st_val if st_val > 0.0 else 1.0
+        for uid_s, sc in rewards.items():
             try:
                 uid = int(uid_s)
                 val = float(sc)
             except Exception:
                 continue
-            effective_weight = st_val if st_val > 0.0 else 1.0
             weighted_sum[uid] = weighted_sum.get(uid, 0.0) + effective_weight * val
             weight_total[uid] = weight_total.get(uid, 0.0) + effective_weight
             per_val_map[uid] = val
+
+        miner_metrics = payload.get("miner_metrics")
+        if isinstance(miner_metrics, dict):
+            for uid_raw, entry_raw in miner_metrics.items():
+                if not isinstance(entry_raw, dict):
+                    continue
+                try:
+                    metric_uid = int(entry_raw.get("miner_uid", uid_raw))
+                except Exception:
+                    try:
+                        metric_uid = int(uid_raw)
+                    except Exception:
+                        continue
+                acc = metric_acc.setdefault(
+                    metric_uid,
+                    {
+                        "avg_reward_num": 0.0,
+                        "avg_reward_den": 0.0,
+                        "avg_eval_score_num": 0.0,
+                        "avg_eval_score_den": 0.0,
+                        "avg_eval_time_num": 0.0,
+                        "avg_eval_time_den": 0.0,
+                        "avg_cost_num": 0.0,
+                        "avg_cost_den": 0.0,
+                        "tasks_sent_num": 0.0,
+                        "tasks_sent_den": 0.0,
+                        "tasks_success_num": 0.0,
+                        "tasks_success_den": 0.0,
+                        "handshake_ok_num": 0.0,
+                        "handshake_ok_den": 0.0,
+                    },
+                )
+
+                avg_reward = _extract_metric_value(entry_raw, "avg_reward", "reward")
+                if avg_reward is None and metric_uid in per_val_map:
+                    avg_reward = float(per_val_map[metric_uid])
+                if avg_reward is not None:
+                    acc["avg_reward_num"] += effective_weight * float(avg_reward)
+                    acc["avg_reward_den"] += effective_weight
+
+                avg_eval_score = _extract_metric_value(entry_raw, "avg_eval_score")
+                if avg_eval_score is not None:
+                    acc["avg_eval_score_num"] += effective_weight * float(avg_eval_score)
+                    acc["avg_eval_score_den"] += effective_weight
+
+                avg_eval_time = _extract_metric_value(entry_raw, "avg_eval_time")
+                if avg_eval_time is None:
+                    avg_eval_time = _extract_metric_value(entry_raw, "avg_evaluation_time")
+                if avg_eval_time is not None:
+                    acc["avg_eval_time_num"] += effective_weight * float(avg_eval_time)
+                    acc["avg_eval_time_den"] += effective_weight
+
+                avg_cost = _extract_metric_value(entry_raw, "avg_cost")
+                if avg_cost is None:
+                    avg_cost = _extract_metric_value(entry_raw, "avg_cost_per_task")
+                if avg_cost is not None:
+                    acc["avg_cost_num"] += effective_weight * float(avg_cost)
+                    acc["avg_cost_den"] += effective_weight
+
+                tasks_sent = _extract_int_metric_value(entry_raw, "tasks_sent", "tasks_attempted")
+                if tasks_sent is not None:
+                    acc["tasks_sent_num"] += effective_weight * float(tasks_sent)
+                    acc["tasks_sent_den"] += effective_weight
+
+                tasks_success = _extract_int_metric_value(entry_raw, "tasks_success", "tasks_completed")
+                if tasks_success is not None:
+                    acc["tasks_success_num"] += effective_weight * float(tasks_success)
+                    acc["tasks_success_den"] += effective_weight
+
+                handshake_ok = entry_raw.get("handshake_ok")
+                if isinstance(handshake_ok, bool):
+                    acc["handshake_ok_den"] += effective_weight
+                    if handshake_ok:
+                        acc["handshake_ok_num"] += effective_weight
+
         included += 1
         fetched.append((hk, cid, st_val))
         scores_by_validator[hk] = per_val_map
+        # Keep normalized download metadata for later IWAP finish_round payloads.
+        downloaded_payloads.append(
+            {
+                "uid": (int(validator_uid) if isinstance(validator_uid, int) else validator_uid),
+                "validator_hotkey": hk,
+                "stake": float(st_val),
+                "cid": cid,
+                "local_evaluation": payload.get("local_evaluation") if isinstance(payload, dict) else None,
+                "payload": payload,
+            }
+        )
 
     result: Dict[int, float] = {}
     for uid, wsum in weighted_sum.items():
@@ -367,13 +701,33 @@ async def aggregate_scores_from_commitments(
         if denom > 0:
             result[uid] = float(wsum / denom)
 
+    stats_by_miner: Dict[int, Dict[str, Any]] = {}
+    for uid, acc in metric_acc.items():
+        stats_entry: Dict[str, Any] = {}
+        if acc.get("avg_reward_den", 0.0) > 0.0:
+            stats_entry["avg_reward"] = float(acc["avg_reward_num"] / acc["avg_reward_den"])
+        if acc.get("avg_eval_score_den", 0.0) > 0.0:
+            stats_entry["avg_eval_score"] = float(acc["avg_eval_score_num"] / acc["avg_eval_score_den"])
+        if acc.get("avg_eval_time_den", 0.0) > 0.0:
+            stats_entry["avg_eval_time"] = float(acc["avg_eval_time_num"] / acc["avg_eval_time_den"])
+        if acc.get("avg_cost_den", 0.0) > 0.0:
+            stats_entry["avg_cost"] = float(acc["avg_cost_num"] / acc["avg_cost_den"])
+        if acc.get("tasks_sent_den", 0.0) > 0.0:
+            stats_entry["tasks_sent"] = int(round(acc["tasks_sent_num"] / acc["tasks_sent_den"]))
+        if acc.get("tasks_success_den", 0.0) > 0.0:
+            stats_entry["tasks_success"] = int(round(acc["tasks_success_num"] / acc["tasks_success_den"]))
+        if acc.get("handshake_ok_den", 0.0) > 0.0:
+            ratio = float(acc["handshake_ok_num"] / acc["handshake_ok_den"])
+            stats_entry["handshake_ok_ratio"] = ratio
+            stats_entry["handshake_ok"] = bool(ratio >= 0.5)
+        if stats_entry:
+            stats_by_miner[int(uid)] = stats_entry
+
     if included > 0:
         all_stakes_zero = all(stake == 0.0 for _, _, stake in fetched)
         consensus_mode = "simple average (all 0τ)" if all_stakes_zero else "stake-weighted"
 
-        bt.logging.success(
-            f"[CONSENSUS] ✅ Aggregation complete | Validators: {included} | Miners: {len(result)} | Mode: {consensus_mode}"
-        )
+        bt.logging.success(f"[CONSENSUS] ✅ Aggregation complete | Validators: {included} | Miners: {len(result)} | Mode: {consensus_mode}")
         bt.logging.info(
             f"[CONSENSUS] Skipped | "
             f"Legacy consensus version: {skipped_legacy_consensus_version} | "
@@ -382,6 +736,7 @@ async def aggregate_scores_from_commitments(
             f"Missing CID: {skipped_missing_cid} | "
             f"Low stake: {skipped_low_stake} | "
             f"IPFS fail: {skipped_ipfs} | "
+            f"Wrong validator_version: {skipped_wrong_validator_version} | "
             f"Verify fail: {skipped_verification_fail} | "
         )
 
@@ -405,17 +760,19 @@ async def aggregate_scores_from_commitments(
             if skipped_ipfs_list:
                 ipfs_str = ", ".join([f"{hk[:10]}…:{cid[:10]}…" for hk, cid in skipped_ipfs_list])
                 bt.logging.debug(f"   ⏭️ IPFS-failed: {ipfs_str}")
+            if skipped_wrong_validator_version_list:
+                vv_str = ", ".join([f"{hk[:10]}…(payload={pv})" for hk, pv in skipped_wrong_validator_version_list])
+                bt.logging.debug(f"   ⏭️ Wrong-validator_version excluded: {vv_str}")
         except Exception:
             pass
         if len(result) > 0:
-            bt.logging.info(f"[CONSENSUS] Aggregated scores ({len(result)} miners):")
             top_sample = list(sorted(result.items(), key=lambda x: x[1], reverse=True))[:10]
-            for uid, score in top_sample:
-                bt.logging.info(f"[CONSENSUS]   UID {uid}: {score:.4f}")
+            top_str = ", ".join(f"UID {uid}={score:.4f}" for uid, score in top_sample)
+            bt.logging.info(f"[CONSENSUS] Aggregated scores ({len(result)} miners) top10: {top_str}")
         else:
-            bt.logging.warning(f"[CONSENSUS] ⚠️ No miners aggregated (all scores were <= 0 or no common miners)")
+            bt.logging.warning("[CONSENSUS] ⚠️ No miners aggregated (all scores were <= 0 or no common miners)")
     else:
-        bt.logging.warning(f"[CONSENSUS] ⚠️ No validators included in aggregation")
+        bt.logging.warning("[CONSENSUS] ⚠️ No validators included in aggregation")
         bt.logging.info(
             f"[CONSENSUS] Reasons | "
             f"Legacy consensus version: {skipped_legacy_consensus_version} | "
@@ -429,13 +786,13 @@ async def aggregate_scores_from_commitments(
         )
 
     # Build details structure for reporting/visualization
-    validators_info = [
-        {"hotkey": hk, "uid": hk_to_uid.get(hk, "?"), "stake": stake, "cid": cid}
-        for hk, cid, stake in fetched
-    ]
+    validators_info = [{"hotkey": hk, "uid": hk_to_uid.get(hk, "?"), "stake": stake, "cid": cid} for hk, cid, stake in fetched]
     details = {
         "validators": validators_info,
+        "rewards_by_validator": scores_by_validator,
         "scores_by_validator": scores_by_validator,
+        "stats_by_miner": stats_by_miner,
+        "downloaded_payloads": downloaded_payloads,
         "skips": {
             "legacy_consensus_version": skipped_legacy_consensus_version_list,
             "wrong_season": skipped_wrong_season_list,
@@ -443,6 +800,7 @@ async def aggregate_scores_from_commitments(
             "missing_cid": skipped_missing_cid_list,
             "low_stake": skipped_low_stake_list,
             "ipfs_fail": skipped_ipfs_list,
+            "wrong_validator_version": skipped_wrong_validator_version_list,
             "verify_fail": skipped_verification_fail_list,
         },
     }
